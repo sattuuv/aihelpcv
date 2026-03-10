@@ -1,0 +1,23 @@
+{
+  "name": "clipvault-ai",
+  "version": "1.0.0",
+  "description": "ClipVault AI Support Bot - Omni-channel AI agent for Discord, Web, and Telegram.",
+  "main": "index.js",
+  "scripts": {
+    "start": "node --max-old-space-size=2048 index.js",
+    "dev": "nodemon --max-old-space-size=2048 index.js"
+  },
+  "dependencies": {
+    "@google/generative-ai": "^0.19.0",
+    "discord.js": "^14.15.3",
+    "dotenv": "^16.4.5",
+    "firebase-admin": "^12.2.0",
+    "node-cron": "^3.0.3"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.4"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
