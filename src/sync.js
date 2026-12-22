@@ -7,7 +7,7 @@
 
 'use strict';
 
-const { Events } = require('discord.js');
+const { Events, PermissionFlagsBits } = require('discord.js');
 const { addToUpdates, addToKnowledgeBase } = require('./firebase');
 
 // Channel IDs from environment variables
@@ -16,6 +16,22 @@ const ADMIN_DOCS_CHANNEL_ID = process.env.ADMIN_DOCS_CHANNEL_ID;
 
 // Minimum content length to sync (avoid syncing empty or trivial messages)
 const MIN_CONTENT_LENGTH = 10;
+const MANAGER_ROLE_ID = process.env.MANAGER_ROLE_ID;
+
+/**
+ * Only trusted staff may write into the knowledge base / updates.
+ * Without this, any member who can post in the sync channels could
+ * poison the AI's grounded answers. Allowed: Administrator,
+ * Manage Server, or the configured Manager role.
+ */
+function canSyncToKnowledgeBase(message) {
+    const member = message.member;
+    if (!member) return false; // DMs / unresolved member: never sync
+    if (member.permissions.has(PermissionFlagsBits.Administrator)) return true;
+    if (member.permissions.has(PermissionFlagsBits.ManageGuild)) return true;
+    if (MANAGER_ROLE_ID && member.roles.cache.has(MANAGER_ROLE_ID)) return true;
+    return false;
+}
 
 /**
  * Starts the sync event listeners on the Discord client.
@@ -40,6 +56,13 @@ function startSyncListeners(client) {
         if (!message.content || message.content.length < MIN_CONTENT_LENGTH) return;
 
         const channelId = message.channelId;
+
+        // ── Permission check: staff only ─────────────────────
+        if ((channelId === ANNOUNCEMENTS_CHANNEL_ID || channelId === ADMIN_DOCS_CHANNEL_ID)
+            && !canSyncToKnowledgeBase(message)) {
+            console.warn(`[Sync] Ignored sync-channel message from non-staff user ${message.author.id} in ${channelId}.`);
+            return;
+        }
 
         // ── Sync: #announcements → `updates` collection ──────────
         if (channelId === ANNOUNCEMENTS_CHANNEL_ID) {

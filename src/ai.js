@@ -1,6 +1,8 @@
 // ============================================================
 //  src/ai.js
-//  Gemini AI Core — ClipVault AI
+//  AI Core — ClipVault AI
+//  - Provider chain: Groq (primary) -> OpenRouter (fallback)
+//    -> Gemini (only if GEMINI_API_KEY is set, last resort).
 //  - TEXT ONLY: Image processing disabled (Memory Guard).
 //  - Grounded: Answers ONLY from knowledge_base + updates.
 //  - Low temperature (0.2) for accuracy.
@@ -8,7 +10,6 @@
 
 'use strict';
 
-const { GoogleGenerativeAI } = require('@google/generative-ai');
 const {
     getKnowledgeBase,
     getUpdates,
@@ -16,22 +17,36 @@ const {
     updateAIMetadata,
 } = require('./firebase');
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+// ── Provider Config ─────────────────────────────────────────
+// Groq and OpenRouter both speak the OpenAI chat-completions
+// format, so one fetch helper covers both (Node >= 18 fetch).
+const OPENAI_COMPATIBLE_PROVIDERS = [
+    {
+        name: 'groq',
+        apiKey: process.env.GROQ_API_KEY,
+        url: 'https://api.groq.com/openai/v1/chat/completions',
+        model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+    },
+    {
+        name: 'openrouter',
+        apiKey: process.env.OPENROUTER_API_KEY,
+        url: 'https://openrouter.ai/api/v1/chat/completions',
+        model: process.env.OPENROUTER_MODEL || 'meta-llama/llama-3.3-70b-instruct:free',
+    },
+].filter((p) => p.apiKey);
 
-// ── Model Config ────────────────────────────────────────────
-const MODEL_NAME = 'gemini-1.5-flash';
+const GEMINI_MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-1.5-flash';
 const GENERATION_CONFIG = {
     temperature: 0.2,
     maxOutputTokens: 1024, // Keep responses concise to save memory
 };
+const AI_TIMEOUT_MS = parseInt(process.env.AI_TIMEOUT_MS, 10) || 30_000;
 
 // MEMORY GUARD: Image processing is DISABLED.
-// All multimodal / attachment content will be rejected.
 const IMAGE_PROCESSING_ENABLED = false;
 
 // ============================================================
 //  KNOWLEDGE BUILDER
-//  Builds a grounded system prompt from Firestore data.
 // ============================================================
 async function buildSystemPrompt() {
     const [knowledgeDocs, updateDocs] = await Promise.all([
@@ -65,48 +80,125 @@ ${updatesText}`;
 }
 
 // ============================================================
+//  PROVIDER CHAIN
+// ============================================================
+function historyToMessages(history) {
+    return (history || [])
+        .filter((h) => h.parts && h.parts.every((p) => typeof p.text === 'string'))
+        .map((h) => ({
+            role: h.role === 'model' ? 'assistant' : 'user',
+            content: h.parts.map((p) => p.text).join(''),
+        }));
+}
+
+async function callOpenAICompatible(provider, messages, temperature, maxTokens) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS);
+    try {
+        const res = await fetch(provider.url, {
+            method: 'POST',
+            signal: controller.signal,
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${provider.apiKey}`,
+            },
+            body: JSON.stringify({
+                model: provider.model,
+                messages,
+                temperature,
+                max_tokens: maxTokens,
+            }),
+        });
+        if (!res.ok) throw new Error(`${provider.name} HTTP ${res.status}`);
+        const data = await res.json();
+        const text = data.choices?.[0]?.message?.content;
+        if (!text) throw new Error(`${provider.name} returned no content`);
+        return text;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function callGemini(systemPrompt, userQuery, history, temperature, maxTokens) {
+    // Lazy require/instantiate so Gemini is truly optional.
+    const { GoogleGenerativeAI } = require('@google/generative-ai');
+    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+    const model = genAI.getGenerativeModel({
+        model: GEMINI_MODEL_NAME,
+        systemInstruction: systemPrompt || undefined,
+        generationConfig: { temperature, maxOutputTokens: maxTokens },
+    });
+    const safeHistory = (history || []).filter(
+        (h) => h.parts && h.parts.every((p) => typeof p.text === 'string')
+    );
+    const chat = model.startChat({ history: safeHistory });
+    const result = await chat.sendMessage(userQuery);
+    const text = result.response.text();
+    if (!text) throw new Error('gemini returned no content');
+    return text;
+}
+
+/**
+ * Try Groq, then OpenRouter, then Gemini (if configured).
+ * Throws only if every configured provider fails / none is set.
+ */
+async function chatCompletion({ systemPrompt, userQuery, history = [], temperature, maxTokens }) {
+    const messages = [
+        ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
+        ...historyToMessages(history),
+        { role: 'user', content: userQuery },
+    ];
+
+    let lastError = null;
+    for (const provider of OPENAI_COMPATIBLE_PROVIDERS) {
+        try {
+            return await callOpenAICompatible(provider, messages, temperature, maxTokens);
+        } catch (err) {
+            console.error(`[AI] ${provider.name} failed, trying next provider:`, err.message);
+            lastError = err;
+        }
+    }
+
+    if (process.env.GEMINI_API_KEY) {
+        try {
+            return await callGemini(systemPrompt, userQuery, history, temperature, maxTokens);
+        } catch (err) {
+            console.error('[AI] gemini fallback failed:', err.message);
+            lastError = err;
+        }
+    }
+
+    throw lastError || new Error('No AI provider configured. Set GROQ_API_KEY or OPENROUTER_API_KEY (or GEMINI_API_KEY).');
+}
+
+// ============================================================
 //  IMAGE QUOTA CHECK
 // ============================================================
 const IMAGE_QUOTA_LIMIT = 2;
 
-/**
- * Returns true if user has remaining image quota. 
- * NOTE: Since IMAGE_PROCESSING_ENABLED=false, this always blocks images.
- */
 async function checkImageQuota(discordId) {
-    if (!IMAGE_PROCESSING_ENABLED) return false; // Always block images
-
+    if (!IMAGE_PROCESSING_ENABLED) return false;
     const meta = await getAIMetadata(discordId);
     return (meta.image_quota || 0) < IMAGE_QUOTA_LIMIT;
 }
 
-/**
- * Increment the image quota counter for a user.
- */
 async function incrementImageQuota(discordId) {
     const meta = await getAIMetadata(discordId);
     const current = meta.image_quota || 0;
     await updateAIMetadata(discordId, { image_quota: current + 1 });
 }
 
-/**
- * Reset daily quotas for ALL users (called by cron at 00:00 UTC).
- * This uses a batch write for efficiency.
- */
 async function resetDailyQuotas() {
     const { getDb } = require('./firebase');
     try {
         const db = getDb();
         const usersSnap = await db.collection('users').get();
         const batch = db.batch();
-
         usersSnap.docs.forEach((doc) => {
-            // Only reset if they have ai_metadata (dot-notation SAFETY)
             if (doc.data().ai_metadata) {
                 batch.update(doc.ref, { 'ai_metadata.image_quota': 0 });
             }
         });
-
         await batch.commit();
         console.log(`[AI] Daily quotas reset for ${usersSnap.size} users.`);
     } catch (err) {
@@ -117,20 +209,10 @@ async function resetDailyQuotas() {
 // ============================================================
 //  CORE QUERY FUNCTION
 // ============================================================
-
-/**
- * Ask the AI a grounded question.
- * @param {string} userQuery     - The user's message text.
- * @param {object|null} userData - Optional Firestore user data to inject.
- * @param {Array}  history       - Optional chat history [ {role, parts} ]
- * @returns {Promise<string>}    - The AI's text response.
- */
 async function askAI(userQuery, userData = null, history = []) {
     try {
-        // Build a fresh, grounded system prompt
         const systemPrompt = await buildSystemPrompt();
 
-        // Inject user data into the query if available
         let enrichedQuery = userQuery;
         if (userData) {
             const userContext = JSON.stringify({
@@ -141,21 +223,13 @@ async function askAI(userQuery, userData = null, history = []) {
             enrichedQuery = `[USER ACCOUNT DATA]: ${userContext}\n\n[USER QUESTION]: ${userQuery}`;
         }
 
-        const model = genAI.getGenerativeModel({
-            model: MODEL_NAME,
-            systemInstruction: systemPrompt,
-            generationConfig: GENERATION_CONFIG,
+        const response = await chatCompletion({
+            systemPrompt,
+            userQuery: enrichedQuery,
+            history,
+            temperature: GENERATION_CONFIG.temperature,
+            maxTokens: GENERATION_CONFIG.maxOutputTokens,
         });
-
-        // Build chat history (text only — no image parts allowed)
-        const safeHistory = history.filter(
-            (h) => h.parts && h.parts.every((p) => typeof p.text === 'string')
-        );
-
-        const chat = model.startChat({ history: safeHistory });
-        const result = await chat.sendMessage(enrichedQuery);
-        const response = result.response.text();
-
         return response || "I'm sorry, I couldn't generate a response. Please try again.";
     } catch (err) {
         console.error('[AI] askAI error:', err.message);
@@ -163,37 +237,31 @@ async function askAI(userQuery, userData = null, history = []) {
     }
 }
 
-/**
- * Generate a ticket summary for the @manager ping.
- * @param {Array<{author, content}>} messages - List of messages in the ticket channel.
- * @returns {Promise<string>}
- */
 async function summarizeTicket(messages) {
     try {
         const transcript = messages
             .map((m) => `${m.author}: ${m.content}`)
             .join('\n');
 
-        const model = genAI.getGenerativeModel({
-            model: MODEL_NAME,
-            generationConfig: { temperature: 0.1, maxOutputTokens: 512 },
-        });
-
-        const prompt = `Summarize the following support ticket conversation in 3-5 bullet points. 
+        const prompt = `Summarize the following support ticket conversation in 3-5 bullet points.
 Focus on: the user's main problem, what was tried, and what still needs to be resolved.
 
 TICKET TRANSCRIPT:
 ${transcript}`;
 
-        const result = await model.generateContent(prompt);
-        return result.response.text() || 'Could not generate summary.';
+        const summary = await chatCompletion({
+            systemPrompt: null,
+            userQuery: prompt,
+            temperature: 0.1,
+            maxTokens: 512,
+        });
+        return summary || 'Could not generate summary.';
     } catch (err) {
         console.error('[AI] summarizeTicket error:', err.message);
         return 'Failed to generate ticket summary. Please review manually.';
     }
 }
 
-// ── Exports ─────────────────────────────────────────────────
 module.exports = {
     askAI,
     summarizeTicket,

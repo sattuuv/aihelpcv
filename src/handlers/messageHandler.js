@@ -16,6 +16,25 @@ const { getUserData, getAIMetadata } = require('../firebase');
 
 const AI_HELP_CHANNEL_ID = process.env.AI_HELP_CHANNEL_ID;
 
+// ── Rate limit (per user, sliding window) ───────────────────
+// Protects AI quota/cost from spam. Defaults: 5 queries / 60s.
+const RATE_LIMIT_MAX = parseInt(process.env.AI_RATE_LIMIT_MAX, 10) || 5;
+const RATE_LIMIT_WINDOW_MS = parseInt(process.env.AI_RATE_LIMIT_WINDOW_MS, 10) || 60_000;
+const rateLimitHits = new Map(); // userId -> [timestamps]
+const rateLimitWarnedAt = new Map(); // userId -> last warning timestamp
+
+function isRateLimited(userId) {
+    const now = Date.now();
+    const hits = (rateLimitHits.get(userId) || []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+    if (hits.length >= RATE_LIMIT_MAX) {
+        rateLimitHits.set(userId, hits);
+        return true;
+    }
+    hits.push(now);
+    rateLimitHits.set(userId, hits);
+    return false;
+}
+
 // Keywords that signal the user wants their private account stats
 const PRIVATE_STAT_KEYWORDS = [
     'my stats', 'my earnings', 'my account', 'my status',
@@ -54,6 +73,17 @@ async function handleMessage(client, message) {
 
     if (!cleanQuery) {
         return sendContextualReply(message, 'Hi! How can I help you today? 😊', false);
+    }
+
+    // ── Guard: Per-user rate limit before any AI call ─────────
+    if (isRateLimited(message.author.id)) {
+        const now = Date.now();
+        // Warn at most once per window so the warning itself can't spam.
+        if (now - (rateLimitWarnedAt.get(message.author.id) || 0) >= RATE_LIMIT_WINDOW_MS) {
+            rateLimitWarnedAt.set(message.author.id, now);
+            return sendContextualReply(message, '⏳ You are sending messages too fast. Please wait a minute and try again.', false);
+        }
+        return;
     }
 
     // ── Check if user is asking for private account stats ─────
